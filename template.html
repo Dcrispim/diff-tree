@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<title>Diff Tree Viewer</title>
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #161a22;
+    --panel-2: #1d222d;
+    --border: #262b37;
+    --text: #e6e8ee;
+    --muted: #8a93a6;
+    --add: #2ea043;
+    --sub: #f85149;
+    --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  .app { display: grid; grid-template-columns: 1fr 360px; grid-template-rows: auto 1fr; height: 100vh; gap: 12px; padding: 12px; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 4px 8px; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .stats { display: flex; gap: 16px; margin-left: auto; font-size: 13px; color: var(--muted); }
+  .stats b { color: var(--text); font-weight: 600; }
+  .pill-add { color: var(--add); }
+  .pill-sub { color: var(--sub); }
+  .breadcrumb { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+  .breadcrumb .crumb { color: var(--accent); cursor: pointer; padding: 2px 6px; border-radius: 4px; }
+  .breadcrumb .crumb:hover { background: var(--panel-2); }
+  .breadcrumb .sep { opacity: .5; }
+  main { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  #treemap { flex: 1; min-height: 0; position: relative; }
+  aside { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; min-height: 0; }
+  .card h2 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+  .ranking { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; flex: 1; min-height: 0; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .row:hover { background: var(--panel-2); }
+  .row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .path { color: var(--muted); font-size: 11px; }
+  .row .meta { display: flex; gap: 6px; font-variant-numeric: tabular-nums; font-size: 11px; }
+  .bar { height: 4px; border-radius: 2px; overflow: hidden; display: flex; margin-top: 4px; background: var(--panel-2); }
+  .bar .add { background: var(--add); }
+  .bar .sub { background: var(--sub); }
+  .node rect { stroke: var(--bg); stroke-width: 1.5px; cursor: pointer; transition: opacity .15s; }
+  .node rect:hover { opacity: .85; }
+  .node text { pointer-events: none; font-size: 11px; fill: #fff; font-weight: 500; }
+  .node .sub-label { font-size: 10px; opacity: .85; font-weight: 400; }
+  .tooltip { position: absolute; pointer-events: none; background: rgba(0,0,0,.92); border: 1px solid var(--border);
+    color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 12px; max-width: 280px; z-index: 10; display: none; }
+  .tooltip .ttl { font-weight: 600; margin-bottom: 4px; word-break: break-all; }
+  .tooltip .kv { display: flex; justify-content: space-between; gap: 16px; }
+  .legend { display: flex; gap: 12px; font-size: 11px; color: var(--muted); align-items: center; }
+  .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .toggle { display: flex; gap: 4px; background: var(--panel-2); padding: 2px; border-radius: 6px; }
+  .toggle button { background: transparent; color: var(--muted); border: 0; padding: 4px 10px; border-radius: 4px; font-size: 12px; cursor: pointer; }
+  .toggle button.active { background: var(--accent); color: #fff; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Diff Tree Viewer</h1>
+    <div class="breadcrumb" id="breadcrumb"></div>
+    <div class="stats">
+      <div><b id="stat-files">0</b> arquivos</div>
+      <div class="pill-add">+<b id="stat-add">0</b></div>
+      <div class="pill-sub">−<b id="stat-sub">0</b></div>
+      <div>Δ <b id="stat-total">0</b></div>
+    </div>
+  </header>
+
+  <main>
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <div class="legend">
+        <span><span class="sw" style="background:var(--add)"></span>predomina add</span>
+        <span><span class="sw" style="background:var(--sub)"></span>predomina sub</span>
+        <span><span class="sw" style="background:#ffb454"></span>misto</span>
+        <span style="margin-left:8px">área = total mudanças</span>
+      </div>
+      <div class="toggle" id="size-toggle">
+        <button data-mode="total" class="active">total</button>
+        <button data-mode="add">add</button>
+        <button data-mode="sub">sub</button>
+      </div>
+    </div>
+    <div id="treemap"></div>
+    <div class="tooltip" id="tooltip"></div>
+  </main>
+
+  <aside>
+    <div class="card" style="flex:1">
+      <h2>Top arquivos modificados</h2>
+      <div class="ranking" id="top-files"></div>
+    </div>
+    <div class="card" style="flex:1">
+      <h2>Hotspots (pastas)</h2>
+      <div class="ranking" id="top-folders"></div>
+    </div>
+  </aside>
+</div>
+
+<script id="tree-data" type="application/json">__TREE_DATA_JSON__</script>
+<script>
+(() => {
+  const RAW = JSON.parse(document.getElementById('tree-data').textContent);
+
+  function toNode(name, obj, parentPath) {
+    const path = parentPath ? parentPath + '/' + name : name;
+    const node = { name, path, add: obj.add || 0, sub: obj.sub || 0, total: (obj.add||0) + (obj.sub||0) };
+    if (obj.children) {
+      node.children = Object.entries(obj.children).map(([k, v]) => toNode(k, v, path));
+    }
+    return node;
+  }
+  const ROOT = { name: 'repo', path: '', children: Object.entries(RAW).map(([k, v]) => toNode(k, v, '')) };
+  ROOT.add = ROOT.children.reduce((s,c) => s + c.add, 0);
+  ROOT.sub = ROOT.children.reduce((s,c) => s + c.sub, 0);
+  ROOT.total = ROOT.add + ROOT.sub;
+
+  const fmt = n => n.toLocaleString('pt-BR');
+
+  const allFiles = [];
+  const allFolders = [];
+  function walk(n, depth=0) {
+    if (n.children && n.children.length) {
+      if (depth > 0) allFolders.push(n);
+      n.children.forEach(c => walk(c, depth+1));
+    } else {
+      allFiles.push(n);
+    }
+  }
+  walk(ROOT);
+
+  document.getElementById('stat-files').textContent = fmt(allFiles.length);
+  document.getElementById('stat-add').textContent = fmt(ROOT.add);
+  document.getElementById('stat-sub').textContent = fmt(ROOT.sub);
+  document.getElementById('stat-total').textContent = fmt(ROOT.total);
+
+  function renderRanking(container, items, withPath) {
+    const max = items.length ? Math.max(...items.map(i => i.total)) : 1;
+    container.innerHTML = '';
+    items.forEach(item => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const addPct = (item.add / max) * 100;
+      const subPct = (item.sub / max) * 100;
+      row.innerHTML = `
+        <div>
+          <div class="name" title="${item.path}">${item.name}</div>
+          ${withPath ? `<div class="path">${item.path.replace('/' + item.name, '') || '/'}</div>` : ''}
+          <div class="bar">
+            <div class="add" style="width:${addPct}%"></div>
+            <div class="sub" style="width:${subPct}%"></div>
+          </div>
+        </div>
+        <div class="meta">
+          <span class="pill-add">+${fmt(item.add)}</span>
+          <span class="pill-sub">−${fmt(item.sub)}</span>
+        </div>`;
+      row.onclick = () => focusPath(item.path);
+      container.appendChild(row);
+    });
+  }
+  const topFiles = [...allFiles].sort((a,b) => b.total - a.total).slice(0, 20);
+  const topFolders = [...allFolders].sort((a,b) => b.total - a.total).slice(0, 20);
+  renderRanking(document.getElementById('top-files'), topFiles, true);
+  renderRanking(document.getElementById('top-folders'), topFolders, true);
+
+  const tmEl = document.getElementById('treemap');
+  const tooltip = document.getElementById('tooltip');
+  let currentNode = ROOT;
+  let sizeMode = 'total';
+
+  function colorFor(n) {
+    if (n.total === 0) return '#3a4150';
+    const ratio = n.add / n.total;
+    if (ratio > 0.6) {
+      const t = (ratio - 0.6) / 0.4;
+      return d3.interpolateRgb('#ffb454', '#2ea043')(t);
+    } else if (ratio < 0.4) {
+      const t = (0.4 - ratio) / 0.4;
+      return d3.interpolateRgb('#ffb454', '#f85149')(t);
+    }
+    return '#ffb454';
+  }
+
+  function findByPath(node, path) {
+    if (node.path === path) return node;
+    if (!node.children) return null;
+    for (const c of node.children) {
+      const f = findByPath(c, path);
+      if (f) return f;
+    }
+    return null;
+  }
+
+  function focusPath(path) {
+    let target = findByPath(ROOT, path);
+    if (!target) return;
+    if (!target.children) {
+      const parts = path.split('/').slice(0, -1).join('/');
+      target = findByPath(ROOT, parts) || ROOT;
+    }
+    currentNode = target;
+    render();
+  }
+
+  function valueFn(n) {
+    if (sizeMode === 'add') return n.add;
+    if (sizeMode === 'sub') return n.sub;
+    return n.total;
+  }
+
+  function render() {
+    const w = tmEl.clientWidth;
+    const h = tmEl.clientHeight;
+    tmEl.innerHTML = '';
+
+    const bc = document.getElementById('breadcrumb');
+    bc.innerHTML = '';
+    const parts = currentNode.path ? currentNode.path.split('/') : [];
+    const rootCrumb = document.createElement('span');
+    rootCrumb.className = 'crumb';
+    rootCrumb.textContent = 'repo';
+    rootCrumb.onclick = () => { currentNode = ROOT; render(); };
+    bc.appendChild(rootCrumb);
+    let acc = '';
+    parts.forEach((p, i) => {
+      const sep = document.createElement('span'); sep.className = 'sep'; sep.textContent = '/'; bc.appendChild(sep);
+      acc = acc ? acc + '/' + p : p;
+      const c = document.createElement('span'); c.className = 'crumb'; c.textContent = p;
+      const pAcc = acc;
+      c.onclick = () => { focusPath(pAcc); };
+      bc.appendChild(c);
+    });
+
+    if (!currentNode.children || !currentNode.children.length) return;
+
+    const root = d3.hierarchy(currentNode)
+      .sum(d => d.children ? 0 : valueFn(d))
+      .sort((a,b) => b.value - a.value);
+
+    if (!root.value) {
+      tmEl.innerHTML = '<div style="color:var(--muted); padding:20px; text-align:center">Sem mudanças neste recorte para o modo selecionado.</div>';
+      return;
+    }
+
+    d3.treemap()
+      .size([w, h])
+      .paddingInner(2)
+      .paddingTop(d => d.depth === 0 ? 0 : 18)
+      .round(true)(root);
+
+    const svg = d3.select(tmEl).append('svg')
+      .attr('width', w).attr('height', h)
+      .style('font', '11px -apple-system, sans-serif');
+
+    const nodes = root.descendants().filter(d => d.depth > 0 && d.depth <= 2);
+
+    const g = svg.selectAll('g.node').data(nodes, d => d.data.path).enter().append('g')
+      .attr('class', 'node')
+      .attr('transform', d => `translate(${d.x0},${d.y0})`);
+
+    g.append('rect')
+      .attr('width', d => Math.max(0, d.x1 - d.x0))
+      .attr('height', d => Math.max(0, d.y1 - d.y0))
+      .attr('fill', d => {
+        if (d.depth === 1 && d.data.children) {
+          return d3.color(colorFor(d.data)).darker(0.8).formatHex();
+        }
+        return colorFor(d.data);
+      })
+      .attr('opacity', d => d.depth === 1 && d.data.children ? 0.55 : 1)
+      .on('click', (ev, d) => {
+        if (d.data.children) {
+          currentNode = d.data;
+          render();
+        }
+      })
+      .on('mousemove', (ev, d) => {
+        tooltip.style.display = 'block';
+        const rect = tmEl.getBoundingClientRect();
+        tooltip.style.left = (ev.clientX - rect.left + 12) + 'px';
+        tooltip.style.top = (ev.clientY - rect.top + 12) + 'px';
+        const ratioPct = d.data.total ? Math.round((d.data.add / d.data.total) * 100) : 0;
+        tooltip.innerHTML = `
+          <div class="ttl">${d.data.path}</div>
+          <div class="kv"><span>Adicionadas</span><b class="pill-add">+${fmt(d.data.add)}</b></div>
+          <div class="kv"><span>Removidas</span><b class="pill-sub">−${fmt(d.data.sub)}</b></div>
+          <div class="kv"><span>Total</span><b>${fmt(d.data.total)}</b></div>
+          <div class="kv"><span>Saldo add</span><b>${ratioPct}%</b></div>
+          ${d.data.children ? `<div class="kv"><span>Filhos</span><b>${d.data.children.length}</b></div>` : ''}`;
+      })
+      .on('mouseleave', () => { tooltip.style.display = 'none'; });
+
+    g.filter(d => d.depth === 1).append('text')
+      .attr('x', 4).attr('y', 12)
+      .text(d => {
+        const w = d.x1 - d.x0;
+        const name = d.data.name;
+        const maxChars = Math.floor(w / 6.5);
+        return name.length > maxChars ? name.slice(0, Math.max(0, maxChars - 1)) + '…' : name;
+      });
+
+    const leaves = g.filter(d => d.depth === 2 || (d.depth === 1 && !d.data.children));
+    leaves.append('text')
+      .attr('x', 4).attr('y', 13)
+      .text(d => {
+        const w = d.x1 - d.x0;
+        const h = d.y1 - d.y0;
+        if (w < 40 || h < 16) return '';
+        const maxChars = Math.floor(w / 6.5);
+        const name = d.data.name;
+        return name.length > maxChars ? name.slice(0, Math.max(0, maxChars - 1)) + '…' : name;
+      });
+    leaves.append('text')
+      .attr('class', 'sub-label')
+      .attr('x', 4).attr('y', 26)
+      .text(d => {
+        const w = d.x1 - d.x0;
+        const h = d.y1 - d.y0;
+        if (w < 50 || h < 30) return '';
+        return `+${d.data.add} −${d.data.sub}`;
+      });
+  }
+
+  document.getElementById('size-toggle').addEventListener('click', (e) => {
+    if (e.target.tagName !== 'BUTTON') return;
+    document.querySelectorAll('#size-toggle button').forEach(b => b.classList.remove('active'));
+    e.target.classList.add('active');
+    sizeMode = e.target.dataset.mode;
+    render();
+  });
+
+  window.addEventListener('resize', render);
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
