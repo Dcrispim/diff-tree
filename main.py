@@ -8,6 +8,7 @@ With --html: a self-contained interactive HTML viewer (D3 treemap + rankings).
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import re
 import subprocess
@@ -55,6 +56,71 @@ def parse_numstat(output: str) -> list[tuple[int, int, str]]:
             continue
         entries.append((added, removed, normalize_rename(path)))
     return entries
+
+
+def load_treeignore(base_dir: Path) -> list[str]:
+    ignore_file = base_dir / ".treeignore"
+    if not ignore_file.is_file():
+        return []
+    patterns: list[str] = []
+    for raw_line in ignore_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line)
+    return patterns
+
+
+def _matches_ignore_pattern(path: str, pattern: str) -> bool:
+    anchored = pattern.startswith("/")
+    if anchored:
+        pattern = pattern[1:]
+
+    dir_only = pattern.endswith("/")
+    if dir_only:
+        pattern = pattern.rstrip("/")
+
+    parts = path.split("/")
+
+    if dir_only:
+        if anchored:
+            return path == pattern or path.startswith(pattern + "/")
+        if path == pattern or path.startswith(pattern + "/"):
+            return True
+        return f"/{pattern}/" in f"/{path}/"
+
+    if anchored:
+        return fnmatch.fnmatchcase(path, pattern)
+
+    if fnmatch.fnmatchcase(path, pattern):
+        return True
+    if fnmatch.fnmatchcase(parts[-1], pattern):
+        return True
+    if any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+        return True
+    if "*" not in pattern and "?" not in pattern and "[" not in pattern:
+        if path == pattern or path.startswith(pattern + "/"):
+            return True
+        if f"/{pattern}/" in f"/{path}/" or path.endswith("/" + pattern):
+            return True
+    return False
+
+
+def is_ignored(path: str, patterns: list[str]) -> bool:
+    if not patterns:
+        return False
+    normalized = path.strip("/")
+    if not normalized:
+        return False
+    return any(_matches_ignore_pattern(normalized, pattern) for pattern in patterns)
+
+
+def filter_entries(
+    entries: list[tuple[int, int, str]], patterns: list[str]
+) -> list[tuple[int, int, str]]:
+    if not patterns:
+        return entries
+    return [entry for entry in entries if not is_ignored(entry[2], patterns)]
 
 
 def build_tree(entries: list[tuple[int, int, str]]) -> dict:
@@ -141,7 +207,7 @@ def main() -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
-    tree = build_tree(parse_numstat(raw))
+    tree = build_tree(filter_entries(parse_numstat(raw), load_treeignore(base_dir)))
     payload = render_html(tree) if args.html else json.dumps(tree, indent=2, ensure_ascii=False)
 
     if args.output:
