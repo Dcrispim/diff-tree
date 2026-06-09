@@ -57,6 +57,21 @@
   .toggle { display: flex; gap: 4px; background: var(--panel-2); padding: 2px; border-radius: 6px; }
   .toggle button { background: transparent; color: var(--muted); border: 0; padding: 4px 10px; border-radius: 4px; font-size: 12px; cursor: pointer; }
   .toggle button.active { background: var(--accent); color: #fff; }
+  .filter-card textarea {
+    width: 100%; min-height: 72px; resize: vertical; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px; font: 12px/1.4 ui-monospace, monospace;
+  }
+  .filter-card textarea::placeholder { color: var(--muted); }
+  .filter-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .filter-actions button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; cursor: pointer;
+  }
+  .filter-actions button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .filter-actions button:disabled { opacity: .45; cursor: not-allowed; }
+  .filter-hint { margin: 6px 0 0; font-size: 11px; color: var(--muted); line-height: 1.4; }
+  .filter-selected { margin-top: 8px; font-size: 11px; color: var(--muted); word-break: break-all; }
+  .filter-selected b { color: var(--text); font-weight: 500; }
 </style>
 </head>
 <body>
@@ -91,6 +106,16 @@
   </main>
 
   <aside>
+    <div class="card filter-card">
+      <h2>Excluir da contagem</h2>
+      <textarea id="exclude-input" placeholder="Um padrão por linha&#10;ex: node_modules/&#10;ex: *.lock&#10;ex: /dist"></textarea>
+      <div class="filter-actions">
+        <button type="button" id="exclude-selected" disabled>Excluir path selecionado</button>
+        <button type="button" id="exclude-clear">Limpar</button>
+      </div>
+      <p class="filter-hint">Mesma sintaxe do <code>.treeignore</code>. Paths excluídos somem do total, treemap e rankings.</p>
+      <div class="filter-selected">Selecionado: <b id="selected-path">—</b></div>
+    </div>
     <div class="card" style="flex:1">
       <h2>Top arquivos modificados</h2>
       <div class="ranking" id="top-files"></div>
@@ -106,38 +131,121 @@
 <script>
 (() => {
   const RAW = JSON.parse(document.getElementById('tree-data').textContent);
+  const fmt = n => n.toLocaleString('pt-BR');
+
+  function matchesIgnorePattern(path, pattern) {
+    let anchored = pattern.startsWith('/');
+    if (anchored) pattern = pattern.slice(1);
+
+    let dirOnly = pattern.endsWith('/');
+    if (dirOnly) pattern = pattern.slice(0, -1);
+
+    const parts = path.split('/');
+
+    if (dirOnly) {
+      if (anchored) return path === pattern || path.startsWith(pattern + '/');
+      if (path === pattern || path.startsWith(pattern + '/')) return true;
+      return ('/' + path + '/').includes('/' + pattern + '/');
+    }
+
+    const glob = (value, pat) => {
+      const re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+      return re.test(value);
+    };
+
+    if (anchored) return glob(path, pattern);
+
+    if (glob(path, pattern)) return true;
+    if (glob(parts[parts.length - 1], pattern)) return true;
+    if (parts.some(part => glob(part, pattern))) return true;
+    if (!/[?*[]/.test(pattern)) {
+      if (path === pattern || path.startsWith(pattern + '/')) return true;
+      if (('/' + path + '/').includes('/' + pattern + '/') || path.endsWith('/' + pattern)) return true;
+    }
+    return false;
+  }
+
+  function parseExcludePatterns(text) {
+    return text.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  }
+
+  function isExcluded(path, patterns) {
+    if (!patterns.length) return false;
+    const normalized = path.replace(/^\/+|\/+$/g, '');
+    if (!normalized) return false;
+    return patterns.some(pattern => matchesIgnorePattern(normalized, pattern));
+  }
+
+  function filterRaw(raw, patterns, parentPath = '') {
+    const result = {};
+    for (const [name, data] of Object.entries(raw)) {
+      const path = parentPath ? parentPath + '/' + name : name;
+      if (isExcluded(path, patterns)) continue;
+
+      if (data.children) {
+        const children = filterRaw(data.children, patterns, path);
+        if (!Object.keys(children).length) continue;
+        const node = { add: 0, sub: 0, children };
+        for (const child of Object.values(children)) {
+          node.add += child.add || 0;
+          node.sub += child.sub || 0;
+        }
+        result[name] = node;
+      } else {
+        result[name] = { add: data.add || 0, sub: data.sub || 0 };
+      }
+    }
+    return result;
+  }
 
   function toNode(name, obj, parentPath) {
     const path = parentPath ? parentPath + '/' + name : name;
-    const node = { name, path, add: obj.add || 0, sub: obj.sub || 0, total: (obj.add||0) + (obj.sub||0) };
+    const node = { name, path, add: obj.add || 0, sub: obj.sub || 0, total: (obj.add || 0) + (obj.sub || 0) };
     if (obj.children) {
       node.children = Object.entries(obj.children).map(([k, v]) => toNode(k, v, path));
     }
     return node;
   }
-  const ROOT = { name: 'repo', path: '', children: Object.entries(RAW).map(([k, v]) => toNode(k, v, '')) };
-  ROOT.add = ROOT.children.reduce((s,c) => s + c.add, 0);
-  ROOT.sub = ROOT.children.reduce((s,c) => s + c.sub, 0);
-  ROOT.total = ROOT.add + ROOT.sub;
 
-  const fmt = n => n.toLocaleString('pt-BR');
-
-  const allFiles = [];
-  const allFolders = [];
-  function walk(n, depth=0) {
-    if (n.children && n.children.length) {
-      if (depth > 0) allFolders.push(n);
-      n.children.forEach(c => walk(c, depth+1));
-    } else {
-      allFiles.push(n);
-    }
+  function buildRoot(raw) {
+    const root = { name: 'repo', path: '', children: Object.entries(raw).map(([k, v]) => toNode(k, v, '')) };
+    root.add = root.children.reduce((s, c) => s + c.add, 0);
+    root.sub = root.children.reduce((s, c) => s + c.sub, 0);
+    root.total = root.add + root.sub;
+    return root;
   }
-  walk(ROOT);
 
-  document.getElementById('stat-files').textContent = fmt(allFiles.length);
-  document.getElementById('stat-add').textContent = fmt(ROOT.add);
-  document.getElementById('stat-sub').textContent = fmt(ROOT.sub);
-  document.getElementById('stat-total').textContent = fmt(ROOT.total);
+  function collectNodes(root) {
+    const allFiles = [];
+    const allFolders = [];
+    function walk(n, depth = 0) {
+      if (n.children && n.children.length) {
+        if (depth > 0) allFolders.push(n);
+        n.children.forEach(c => walk(c, depth + 1));
+      } else {
+        allFiles.push(n);
+      }
+    }
+    walk(root);
+    return { allFiles, allFolders };
+  }
+
+  const tmEl = document.getElementById('treemap');
+  const tooltip = document.getElementById('tooltip');
+  const excludeInput = document.getElementById('exclude-input');
+  const excludeSelectedBtn = document.getElementById('exclude-selected');
+  const selectedPathEl = document.getElementById('selected-path');
+
+  let ROOT = buildRoot(RAW);
+  let currentNode = ROOT;
+  let selectedPath = '';
+  let sizeMode = 'total';
+
+  function setSelectedPath(path) {
+    selectedPath = path || '';
+    selectedPathEl.textContent = selectedPath || '—';
+    excludeSelectedBtn.disabled = !selectedPath;
+  }
 
   function renderRanking(container, items, withPath) {
     const max = items.length ? Math.max(...items.map(i => i.total)) : 1;
@@ -160,19 +268,33 @@
           <span class="pill-add">+${fmt(item.add)}</span>
           <span class="pill-sub">−${fmt(item.sub)}</span>
         </div>`;
-      row.onclick = () => focusPath(item.path);
+      row.onclick = () => {
+        setSelectedPath(item.path);
+        focusPath(item.path);
+      };
       container.appendChild(row);
     });
   }
-  const topFiles = [...allFiles].sort((a,b) => b.total - a.total).slice(0, 20);
-  const topFolders = [...allFolders].sort((a,b) => b.total - a.total).slice(0, 20);
-  renderRanking(document.getElementById('top-files'), topFiles, true);
-  renderRanking(document.getElementById('top-folders'), topFolders, true);
 
-  const tmEl = document.getElementById('treemap');
-  const tooltip = document.getElementById('tooltip');
-  let currentNode = ROOT;
-  let sizeMode = 'total';
+  function refreshView() {
+    const patterns = parseExcludePatterns(excludeInput.value);
+    ROOT = buildRoot(filterRaw(RAW, patterns));
+    const { allFiles, allFolders } = collectNodes(ROOT);
+
+    document.getElementById('stat-files').textContent = fmt(allFiles.length);
+    document.getElementById('stat-add').textContent = fmt(ROOT.add);
+    document.getElementById('stat-sub').textContent = fmt(ROOT.sub);
+    document.getElementById('stat-total').textContent = fmt(ROOT.total);
+
+    const topFiles = [...allFiles].sort((a, b) => b.total - a.total).slice(0, 20);
+    const topFolders = [...allFolders].sort((a, b) => b.total - a.total).slice(0, 20);
+    renderRanking(document.getElementById('top-files'), topFiles, true);
+    renderRanking(document.getElementById('top-folders'), topFolders, true);
+
+    if (selectedPath && isExcluded(selectedPath, patterns)) setSelectedPath('');
+    if (!findByPath(ROOT, currentNode.path)) currentNode = ROOT;
+    render();
+  }
 
   function colorFor(n) {
     if (n.total === 0) return '#3a4150';
@@ -198,6 +320,7 @@
   }
 
   function focusPath(path) {
+    setSelectedPath(path);
     let target = findByPath(ROOT, path);
     if (!target) return;
     if (!target.children) {
@@ -225,7 +348,7 @@
     const rootCrumb = document.createElement('span');
     rootCrumb.className = 'crumb';
     rootCrumb.textContent = 'repo';
-    rootCrumb.onclick = () => { currentNode = ROOT; render(); };
+    rootCrumb.onclick = () => { setSelectedPath(''); currentNode = ROOT; render(); };
     bc.appendChild(rootCrumb);
     let acc = '';
     parts.forEach((p, i) => {
@@ -233,7 +356,7 @@
       acc = acc ? acc + '/' + p : p;
       const c = document.createElement('span'); c.className = 'crumb'; c.textContent = p;
       const pAcc = acc;
-      c.onclick = () => { focusPath(pAcc); };
+      c.onclick = () => { setSelectedPath(pAcc); focusPath(pAcc); };
       bc.appendChild(c);
     });
 
@@ -275,6 +398,7 @@
       })
       .attr('opacity', d => d.depth === 1 && d.data.children ? 0.55 : 1)
       .on('click', (ev, d) => {
+        setSelectedPath(d.data.path);
         if (d.data.children) {
           currentNode = d.data;
           render();
@@ -327,6 +451,23 @@
       });
   }
 
+  function appendExcludePattern(path) {
+    const lines = excludeInput.value.split('\n').map(line => line.trim()).filter(Boolean);
+    if (!lines.includes(path)) lines.push(path);
+    excludeInput.value = lines.join('\n') + '\n';
+    refreshView();
+  }
+
+  excludeInput.addEventListener('input', refreshView);
+  excludeSelectedBtn.addEventListener('click', () => {
+    if (selectedPath) appendExcludePattern(selectedPath);
+  });
+  document.getElementById('exclude-clear').addEventListener('click', () => {
+    excludeInput.value = '';
+    setSelectedPath('');
+    refreshView();
+  });
+
   document.getElementById('size-toggle').addEventListener('click', (e) => {
     if (e.target.tagName !== 'BUTTON') return;
     document.querySelectorAll('#size-toggle button').forEach(b => b.classList.remove('active'));
@@ -336,7 +477,7 @@
   });
 
   window.addEventListener('resize', render);
-  requestAnimationFrame(render);
+  refreshView();
 })();
 </script>
 </body>
